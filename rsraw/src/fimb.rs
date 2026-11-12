@@ -1448,7 +1448,7 @@ pub struct Thumbnail<'a> {
 
 impl<'a> Thumbnail<'a> {
     pub fn format(&self) -> u32 {
-        self.data.tformat
+        self.data.tformat as u32
     }
 
     pub fn width(&self) -> u16 {

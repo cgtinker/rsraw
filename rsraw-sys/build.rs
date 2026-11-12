@@ -1,7 +1,11 @@
-use std::{env, path::Path};
+use std::{env, fs, path::Path};
+
+/// Set to regenerate the bindings with bindgen even when a pregenerated file exists.
+const REGENERATE_ENV: &str = "RSRAW_REGENERATE_BINDINGS";
 
 fn main() {
     let dir = env::var_os("OUT_DIR").unwrap();
+    println!("cargo:rerun-if-env-changed={REGENERATE_ENV}");
     bindings(&dir);
     build(&dir);
 }
@@ -10,7 +14,15 @@ fn build(out_dir: impl AsRef<Path>) {
     let mut libraw = cc::Build::new();
     let compiler = libraw.get_compiler();
     if compiler.is_like_msvc() {
-        panic!("MSVC is not supported");
+        // Static lib, no __declspec(dllimport) on the C API; WIN32 selects the
+        // Win32 code paths the LibRaw MSVC makefile builds with.
+        libraw.flag("/EHsc");
+        libraw.define("WIN32", None);
+        libraw.define("LIBRAW_NODLL", None);
+    } else {
+        // thread safety
+        libraw.flag("-pthread");
+        libraw.static_flag(true);
     }
 
     libraw.cpp(true);
@@ -107,9 +119,6 @@ fn build(out_dir: impl AsRef<Path>) {
     libraw.flag_if_supported("-Wno-unused-result");
     libraw.flag_if_supported("-Wno-format-overflow");
 
-    // thread safety
-    libraw.flag("-pthread");
-    libraw.static_flag(true);
     libraw.compile("raw");
 
     println!(
@@ -119,9 +128,22 @@ fn build(out_dir: impl AsRef<Path>) {
     println!("cargo:rustc-link-lib=static=raw");
 }
 
+/// Pregenerated bindings live in `src/bindings/<target>.rs`. When one exists for the
+/// current target it is used as-is, so that target needs no libclang at build time.
+/// Other targets (or `RSRAW_REGENERATE_BINDINGS=1`) run bindgen, which needs libclang;
+/// regenerating also refreshes the pregenerated file so it can be committed.
 fn bindings(out_dir: impl AsRef<Path>) {
     let path = out_dir.as_ref().join("bindings.rs");
-    if path.exists() {
+    let target = env::var("TARGET").unwrap();
+    let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
+    let pregenerated = Path::new(&manifest_dir)
+        .join("src/bindings")
+        .join(format!("{target}.rs"));
+    println!("cargo:rerun-if-changed={}", pregenerated.display());
+
+    let regenerate = env::var_os(REGENERATE_ENV).is_some_and(|v| !v.is_empty() && v != "0");
+    if pregenerated.exists() && !regenerate {
+        fs::copy(&pregenerated, &path).expect("Couldn't copy pregenerated bindings!");
         return;
     }
     let bindings = bindgen::Builder::default()
@@ -233,6 +255,10 @@ fn bindings(out_dir: impl AsRef<Path>) {
         .expect("Unable to generate bindings");
 
     bindings
-        .write_to_file(path)
+        .write_to_file(&path)
         .expect("Couldn't write bindings!");
+    if regenerate {
+        fs::create_dir_all(pregenerated.parent().unwrap()).unwrap();
+        fs::copy(&path, &pregenerated).expect("Couldn't update pregenerated bindings!");
+    }
 }
