@@ -38,6 +38,9 @@ pub enum Error {
     InvalidPath,
     /// Caller-supplied buffer was smaller than required.
     BufferTooSmall,
+    /// A parameter or argument failed Rust-side validation before reaching LibRaw
+    /// (for example `output_bps` other than 8 or 16, or a misaligned 16-bit buffer).
+    InvalidParameter,
     /// Unrecognized LibRaw error code.
     Unknown(i32),
 }
@@ -118,7 +121,7 @@ impl Error {
             Self::VersionMismatch => sys::LibRaw_errors_LIBRAW_VERSION_MISMATCH as i32,
             Self::System(errno) => errno,
             Self::Unknown(code) => code,
-            Self::InvalidPath | Self::BufferTooSmall => return None,
+            Self::InvalidPath | Self::BufferTooSmall | Self::InvalidParameter => return None,
         })
     }
 
@@ -136,6 +139,7 @@ impl Display for Error {
         match self {
             Self::InvalidPath => write!(f, "invalid path for LibRaw C string"),
             Self::BufferTooSmall => write!(f, "destination buffer is too small"),
+            Self::InvalidParameter => write!(f, "invalid parameter"),
             Self::System(errno) => {
                 let io_err = std::io::Error::from_raw_os_error(*errno);
                 write!(f, "libraw system error ({errno}): {io_err}")
@@ -223,5 +227,8 @@ mod tests {
         assert_eq!(Error::BufferTooSmall.code(), None);
         assert!(!Error::BufferTooSmall.is_fatal());
         assert!(!Error::BufferTooSmall.to_string().is_empty());
+        assert_eq!(Error::InvalidParameter.code(), None);
+        assert!(!Error::InvalidParameter.is_fatal());
+        assert!(!Error::InvalidParameter.to_string().is_empty());
     }
 }

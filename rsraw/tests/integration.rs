@@ -49,7 +49,9 @@ fn test_global_helpers() {
 #[test]
 fn test_open_errors_and_recycle() {
     // Nonexistent file
-    let err = LibRaw::from_file(asset("does-not-exist.RAW")).err().unwrap();
+    let err = LibRaw::from_file(asset("does-not-exist.RAW"))
+        .err()
+        .unwrap();
     assert!(matches!(err, Error::Io | Error::System(_)));
     assert!(!err.to_string().is_empty());
 
@@ -201,7 +203,7 @@ fn test_unpack_raw_buffers_and_raw2image() {
     lr.adjust_maximum().unwrap();
     let crop_idx = lr.adjust_to_raw_inset_crop(0xFFFF, 0.55).unwrap();
     assert!(crop_idx >= 0);
-    lr.convert_float_to_int(4096.0, 32767.0, 16383.0);
+    lr.convert_float_to_int(4096.0, 32767.0, 16383.0).unwrap();
     lr.recycle_datastream();
     lr.free_image();
 }
@@ -280,6 +282,35 @@ fn test_dcraw_process_8bit_16bit_and_copy_mem_image() {
     assert_eq!(&bgr[0..2], &exact[4..6]);
     assert_eq!(&bgr[2..4], &exact[2..4]);
     assert_eq!(&bgr[4..6], &exact[0..2]);
+
+    // 16-bit output is written as u16: misaligned buffers and odd strides are rejected
+    let mut padded = vec![0u8; stride * fmt.height as usize + 2];
+    assert_eq!(
+        lr.copy_mem_image(&mut padded[1..], stride, false),
+        Err(Error::InvalidParameter)
+    );
+    let mut wide = vec![0u8; (stride + 1) * fmt.height as usize];
+    assert_eq!(
+        lr.copy_mem_image(&mut wide, stride + 1, false),
+        Err(Error::InvalidParameter)
+    );
+
+    // LibRaw only supports 8 or 16 bits per sample; anything else would overflow its buffers
+    for bps in [0, 1, 12, 32, -8] {
+        lr.params_mut().set_output_bps(bps);
+        assert_eq!(
+            lr.dcraw_make_mem_image().err(),
+            Some(Error::InvalidParameter)
+        );
+        assert_eq!(
+            lr.copy_mem_image(&mut exact, stride, false),
+            Err(Error::InvalidParameter)
+        );
+        assert_eq!(
+            lr.dcraw_ppm_tiff_writer(std::env::temp_dir().join("rsraw_test_bad_bps.ppm")),
+            Err(Error::InvalidParameter)
+        );
+    }
 
     // Debug formatting on ProcessedImage
     let dbg = format!("{img16:?}");
@@ -426,4 +457,38 @@ fn test_open_bayer_and_param_safety() {
     assert_eq!(blr.sizes().height(), 32);
     blr.unpack().unwrap();
     assert_eq!(blr.rawdata().raw_image().unwrap().len(), 32 * 32);
+}
+
+#[test]
+fn test_mem_image_requires_processing() {
+    let mut lr = LibRaw::from_file(asset("test-z8.NEF")).unwrap();
+    lr.unpack().unwrap();
+    assert_eq!(lr.dcraw_make_mem_image().err(), Some(Error::OutOfOrderCall));
+    let mut buf = vec![0u8; 64];
+    assert_eq!(
+        lr.copy_mem_image(&mut buf, 8, false),
+        Err(Error::OutOfOrderCall)
+    );
+}
+
+#[test]
+fn test_adjust_sizes_info_only_rejected_while_image_allocated() {
+    let mut lr = LibRaw::from_file(asset("test-z8.NEF")).unwrap();
+    lr.unpack().unwrap();
+    lr.raw2image().unwrap();
+    let len = lr.image().unwrap().len();
+    assert_eq!(lr.adjust_sizes_info_only(), Err(Error::OutOfOrderCall));
+    assert_eq!(lr.image().unwrap().len(), len);
+
+    lr.free_image();
+    lr.adjust_sizes_info_only().unwrap();
+}
+
+#[test]
+fn test_color_at_negative_coordinates() {
+    let mut lr = LibRaw::from_file(asset("test-z8.NEF")).unwrap();
+    lr.unpack().unwrap();
+    for (row, col) in [(-1, -1), (-7, 0), (0, -100), (i32::MIN, i32::MIN)] {
+        assert!((0..=6).contains(&lr.color_at(row, col)));
+    }
 }

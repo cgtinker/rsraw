@@ -40,3 +40,43 @@ jobs:
 
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+
+  # The pregenerated Windows MSVC bindings let MSVC builds skip libclang. They are
+  # generated with bindgen against real MSVC headers here and must match the committed
+  # files; on mismatch, download the artifact and commit it.
+  msvc-bindings:
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          # bindgen formats its output with rustfmt; without it the diff would fail
+          components: rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Regenerate bindings
+        env:
+          RSRAW_REGENERATE_BINDINGS: 1
+        run: cargo build -p rsraw-sys --target ${{ matrix.target }}
+
+      - name: Check pregenerated bindings are up to date
+        shell: bash
+        run: git diff --exit-code -- rsraw-sys/src/bindings/${{ matrix.target }}.rs
+
+      - name: Upload regenerated bindings
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bindings-${{ matrix.target }}
+          path: rsraw-sys/src/bindings/${{ matrix.target }}.rs

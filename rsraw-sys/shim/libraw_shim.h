@@ -13,8 +13,8 @@ DllDef int libraw_shim_error_count(libraw_data_t *lr);
 DllDef int libraw_shim_thumb_ok(libraw_data_t *lr, INT64 maxsz);
 DllDef int libraw_shim_raw2image_ex(libraw_data_t *lr, int do_subtract_black);
 DllDef int libraw_shim_adjust_maximum(libraw_data_t *lr);
-DllDef void libraw_shim_convert_float_to_int(libraw_data_t *lr, float dmin,
-                                             float dmax, float dtarget);
+DllDef int libraw_shim_convert_float_to_int(libraw_data_t *lr, float dmin,
+                                            float dmax, float dtarget);
 DllDef int libraw_shim_is_fuji_rotated(libraw_data_t *lr);
 DllDef int libraw_shim_is_sraw(libraw_data_t *lr);
 DllDef int libraw_shim_sraw_midpoint(libraw_data_t *lr);

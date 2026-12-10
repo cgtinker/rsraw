@@ -29,6 +29,8 @@ fn build() {
     } else {
         // thread safety
         libraw.flag("-pthread");
+        // The shim uses lambdas; older Apple clang still defaults to C++98.
+        libraw.std("c++14");
     }
 
     libraw.cpp(true);
@@ -146,7 +148,7 @@ fn bindings(out_dir: impl AsRef<Path>) {
         return;
     }
 
-    let bindings = bindgen::Builder::default()
+    let mut builder = bindgen::Builder::default()
         .header("shim/libraw_shim.h")
         .clang_arg("-ILibRaw")
         .use_core()
@@ -155,14 +157,22 @@ fn bindings(out_dir: impl AsRef<Path>) {
         .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
         .derive_eq(true)
         .no_partialeq("libraw_callbacks_t")
-        .no_partialeq("__sFILE")
-        .no_partialeq("_IO_FILE")
         .size_t_is_usize(true)
         .allowlist_function("libraw_.*")
         .allowlist_type("libraw_.*|LibRaw.*|LIBRAW_.*|ph1_t")
         .allowlist_var("LIBRAW_.*")
-        .generate()
-        .expect("Unable to generate bindings");
+        // C library types come from `libc` (re-exported in lib.rs) instead of being
+        // generated from the system headers, so the output depends only on LibRaw and the
+        // target ABI. That keeps a pregenerated file reproducible on any machine.
+        // Blocklisting is not recursive-safe on its own, so the C library's internal types
+        // behind them (`__sFILE`, `_iobuf`, `_IO_FILE`, `__time64_t`, ...) are blocked too.
+        .blocklist_type("FILE|time_t|wchar_t|fpos_t|__.*|_iobuf|_IO_.*")
+        .raw_line("pub use libc::{time_t, wchar_t, FILE};");
+    if target.ends_with("-windows-msvc") {
+        // Match the defines the library is compiled with (see `build`).
+        builder = builder.clang_arg("-DWIN32").clang_arg("-DLIBRAW_NODLL");
+    }
+    let bindings = builder.generate().expect("Unable to generate bindings");
 
     bindings
         .write_to_file(&path)

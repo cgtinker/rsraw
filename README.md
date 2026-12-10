@@ -78,7 +78,9 @@ cargo test --workspace
 
 - Rust (stable)
 - C++ compiler (Clang, GCC, or MSVC)
-- `libclang` for `bindgen` (unless pregenerated bindings exist in `rsraw-sys/src/bindings/<target>.rs`; set `RSRAW_REGENERATE_BINDINGS=1` to refresh/commit them)
+- `libclang` for `bindgen`, **except on Windows MSVC** (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`): those targets use the pregenerated bindings in `rsraw-sys/src/bindings/<target>.rs`, so MSVC alone is enough
+
+To refresh pregenerated bindings (e.g. after updating LibRaw or the shim), build with `RSRAW_REGENERATE_BINDINGS=1` on that target and commit the updated file. CI regenerates the MSVC bindings on Windows and fails if the committed files are stale.
 
 ## License
 

@@ -66,6 +66,7 @@ mod util;
 use std::{
     ffi::{c_void, CString},
     marker::PhantomData,
+    mem,
     path::Path,
     ptr::{self, NonNull},
     slice,
@@ -76,9 +77,9 @@ use rsraw_sys as sys;
 pub use callbacks::{DataErrorCallback, ExifParserCallback, ProgressCallback};
 pub use consts::{ImageFormat, InternalThumbnailFormat, OpenBayerPattern, ThumbnailFormat};
 pub use data::{
-    Area, ColorData, DecoderInfo, DngColor, DngLevels, DngRawOpcode, DngLens, GpsInfo,
-    ImageParams, ImageSizes, ImgOther, InternalOutputParams, MemImageFormat, NikonLens, P1Color,
-    Ph1Data, RawData, RawInsetCrop, SensorHighSpeedCrop, Thumbnail, ThumbnailItem, ThumbsList,
+    Area, ColorData, DecoderInfo, DngColor, DngLens, DngLevels, DngRawOpcode, GpsInfo, ImageParams,
+    ImageSizes, ImgOther, InternalOutputParams, MemImageFormat, NikonLens, P1Color, Ph1Data,
+    RawData, RawInsetCrop, SensorHighSpeedCrop, Thumbnail, ThumbnailItem, ThumbsList,
 };
 pub use error::{Error, Result};
 pub use makernotes::{
@@ -248,10 +249,15 @@ impl<'buf> LibRaw<'buf> {
     // Opening & lifecycle
     // ------------------------------------------------------------------------
 
-    /// Open a raw file from disk (`libraw_open_file` on Unix, `libraw_open_wfile` on Windows).
+    /// Open a raw file from disk (`libraw_open_wfile` on Windows MSVC, `libraw_open_file`
+    /// elsewhere).
+    ///
+    /// LibRaw only defines `libraw_open_wfile` when `LIBRAW_WIN32_UNICODEPATHS` is set, which
+    /// MSVC always enables but MinGW toolchains may not, so other Windows targets fall back to
+    /// the narrow (ANSI code page) path API.
     pub fn open_file<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         let path = path.as_ref();
-        #[cfg(windows)]
+        #[cfg(all(windows, target_env = "msvc"))]
         {
             use std::os::windows::ffi::OsStrExt;
             let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
@@ -261,7 +267,7 @@ impl<'buf> LibRaw<'buf> {
             wide.push(0);
             Error::check(unsafe { sys::libraw_open_wfile(self.raw.as_ptr(), wide.as_ptr()) })
         }
-        #[cfg(not(windows))]
+        #[cfg(not(all(windows, target_env = "msvc")))]
         {
             let cpath = path_to_cstring(path)?;
             Error::check(unsafe { sys::libraw_open_file(self.raw.as_ptr(), cpath.as_ptr()) })
@@ -371,15 +377,23 @@ impl<'buf> LibRaw<'buf> {
     }
 
     /// Compute final output dimensions in `sizes` without decoding (`libraw_adjust_sizes_info_only`).
+    ///
+    /// Returns [`Error::OutOfOrderCall`] while the `image` buffer is allocated (after
+    /// [`raw2image`](Self::raw2image) or [`dcraw_process`](Self::dcraw_process)): LibRaw
+    /// rewrites `iwidth`/`iheight` in place without resizing that buffer, which would make
+    /// [`image`](Self::image) and [`copy_mem_image`](Self::copy_mem_image) read past its end.
+    /// Call [`free_image`](Self::free_image) first.
     pub fn adjust_sizes_info_only(&mut self) -> Result<()> {
+        if !self.as_ref().image.is_null() {
+            return Err(Error::OutOfOrderCall);
+        }
         Error::check(unsafe { sys::libraw_adjust_sizes_info_only(self.raw.as_ptr()) })
     }
 
     /// Adjust margins to a vendor raw inset crop (`libraw_adjust_to_raw_inset_crop`).
     /// Returns the 1-based index of the applied crop (`0` if none applied).
     pub fn adjust_to_raw_inset_crop(&mut self, mask: u32, maxcrop: f32) -> Result<i32> {
-        let rc =
-            unsafe { sys::libraw_adjust_to_raw_inset_crop(self.raw.as_ptr(), mask, maxcrop) };
+        let rc = unsafe { sys::libraw_adjust_to_raw_inset_crop(self.raw.as_ptr(), mask, maxcrop) };
         if rc < 0 {
             Err(Error::from_code(rc).unwrap_or(Error::Unknown(rc)))
         } else {
@@ -393,8 +407,13 @@ impl<'buf> LibRaw<'buf> {
     }
 
     /// Convert floating-point raw data to 16-bit integer raw data (`LibRaw::convertFloatToInt`).
-    pub fn convert_float_to_int(&mut self, dmin: f32, dmax: f32, dtarget: f32) {
-        unsafe { sys::libraw_shim_convert_float_to_int(self.raw.as_ptr(), dmin, dmax, dtarget) }
+    ///
+    /// Fails with [`Error::TooBig`] when the converted data would exceed
+    /// `max_raw_memory_mb`, or [`Error::InsufficientMemory`] if allocation fails.
+    pub fn convert_float_to_int(&mut self, dmin: f32, dmax: f32, dtarget: f32) -> Result<()> {
+        Error::check(unsafe {
+            sys::libraw_shim_convert_float_to_int(self.raw.as_ptr(), dmin, dmax, dtarget)
+        })
     }
 
     /// Run dcraw-compatible postprocessing pipeline (`libraw_dcraw_process`).
@@ -403,7 +422,12 @@ impl<'buf> LibRaw<'buf> {
     }
 
     /// Render the processed image into an owned [`ProcessedImage`] (`libraw_dcraw_make_mem_image`).
+    ///
+    /// Returns [`Error::InvalidParameter`] unless `output_bps` is 8 or 16, and
+    /// [`Error::OutOfOrderCall`] if postprocessing stopped before the image has its final
+    /// dimensions (see [`copy_mem_image`](Self::copy_mem_image)).
     pub fn dcraw_make_mem_image(&mut self) -> Result<ProcessedImage> {
+        self.checked_mem_image_format()?;
         let mut errc: i32 = 0;
         let ptr = unsafe { sys::libraw_dcraw_make_mem_image(self.raw.as_ptr(), &mut errc) };
         if let Some(err) = Error::from_code(errc) {
@@ -453,9 +477,13 @@ impl<'buf> LibRaw<'buf> {
 
     /// Copy the processed image directly into a caller-provided buffer (`LibRaw::copy_mem_image`).
     ///
-    /// Validates that `stride` holds a full row and `dst.len() >= stride * height`.
+    /// Validates that `stride` holds a full row, that `dst.len() >= stride * height`, and for
+    /// 16-bit output that `dst` and `stride` are 2-byte aligned. Returns
+    /// [`Error::InvalidParameter`] unless `output_bps` is 8 or 16, and
+    /// [`Error::OutOfOrderCall`] if postprocessing stopped before the image has its final
+    /// dimensions (e.g. cancelled between `PRE_INTERPOLATE` and `FUJI_ROTATE`).
     pub fn copy_mem_image(&mut self, dst: &mut [u8], stride: usize, bgr: bool) -> Result<()> {
-        let fmt = self.get_mem_image_format();
+        let fmt = self.checked_mem_image_format()?;
         let bytes_per_sample = (fmt.bps as usize) / 8;
         let row_bytes = (fmt.width as usize)
             .checked_mul(fmt.colors as usize)
@@ -470,6 +498,11 @@ impl<'buf> LibRaw<'buf> {
         if dst.len() < total {
             return Err(Error::BufferTooSmall);
         }
+        if bytes_per_sample == 2
+            && (!stride.is_multiple_of(2) || dst.as_ptr().align_offset(mem::align_of::<u16>()) != 0)
+        {
+            return Err(Error::InvalidParameter);
+        }
         let stride_i32 = i32::try_from(stride).map_err(|_| Error::TooBig)?;
         Error::check(unsafe {
             sys::libraw_shim_copy_mem_image(
@@ -481,8 +514,45 @@ impl<'buf> LibRaw<'buf> {
         })
     }
 
+    /// The format `LibRaw::copy_mem_image` will write, checked against what it actually writes.
+    ///
+    /// `copy_mem_image` emits `sizes.height` rows of `sizes.width` pixels (swapped when
+    /// `flip & 4`) with `idata.colors` samples of 1 or 2 bytes (2 for any `output_bps != 8`),
+    /// while `get_mem_image_format` predicts post-rotation dimensions until `FUJI_ROTATE`
+    /// has run. Buffers are sized from the latter, so both must agree for the write to stay
+    /// in bounds.
+    fn checked_mem_image_format(&self) -> Result<MemImageFormat> {
+        let d = self.as_ref();
+        if !matches!(d.params.output_bps, 8 | 16) {
+            return Err(Error::InvalidParameter);
+        }
+        if (d.progress_flags & consts::progress::THUMB_MASK) < consts::progress::PRE_INTERPOLATE
+            || d.image.is_null()
+        {
+            return Err(Error::OutOfOrderCall);
+        }
+        let fmt = self.get_mem_image_format();
+        let (mut width, mut height) = (u32::from(d.sizes.width), u32::from(d.sizes.height));
+        if d.sizes.flip & 4 != 0 {
+            mem::swap(&mut width, &mut height);
+        }
+        if fmt.width != width
+            || fmt.height != height
+            || !(1..=4).contains(&d.idata.colors)
+            || fmt.colors != d.idata.colors as u32
+        {
+            return Err(Error::OutOfOrderCall);
+        }
+        Ok(fmt)
+    }
+
     /// Write the processed image as PPM or TIFF (`libraw_dcraw_ppm_tiff_writer`).
+    ///
+    /// Returns [`Error::InvalidParameter`] unless `output_bps` is 8 or 16.
     pub fn dcraw_ppm_tiff_writer<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
+        if !matches!(self.as_ref().params.output_bps, 8 | 16) {
+            return Err(Error::InvalidParameter);
+        }
         let cpath = path_to_cstring(path.as_ref())?;
         Error::check(unsafe {
             sys::libraw_dcraw_ppm_tiff_writer(self.raw.as_ptr(), cpath.as_ptr())
@@ -492,9 +562,7 @@ impl<'buf> LibRaw<'buf> {
     /// Write the unpacked thumbnail to disk (`libraw_dcraw_thumb_writer`).
     pub fn dcraw_thumb_writer<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         let cpath = path_to_cstring(path.as_ref())?;
-        Error::check(unsafe {
-            sys::libraw_dcraw_thumb_writer(self.raw.as_ptr(), cpath.as_ptr())
-        })
+        Error::check(unsafe { sys::libraw_dcraw_thumb_writer(self.raw.as_ptr(), cpath.as_ptr()) })
     }
 
     // ------------------------------------------------------------------------
@@ -514,8 +582,7 @@ impl<'buf> LibRaw<'buf> {
             decoder_flags: 0,
         };
         Error::check(unsafe { sys::libraw_get_decoder_info(self.raw.as_ptr(), &mut info) })?;
-        let decoder_name =
-            unsafe { c_ptr_to_static_str(info.decoder_name) }.unwrap_or("");
+        let decoder_name = unsafe { c_ptr_to_static_str(info.decoder_name) }.unwrap_or("");
         Ok(DecoderInfo {
             decoder_name,
             decoder_flags: info.decoder_flags,
@@ -523,7 +590,15 @@ impl<'buf> LibRaw<'buf> {
     }
 
     /// Color index (0..=3, or 6 for non-CFA) at `(row, col)` (`libraw_COLOR`).
+    ///
+    /// Negative coordinates are wrapped into the X-Trans 6x6 period first: LibRaw's `fcol`
+    /// indexes its `xtrans` table with `(row + 6) % 6`, which goes out of bounds below -6.
     pub fn color_at(&self, row: i32, col: i32) -> i32 {
+        let (row, col) = if self.as_ref().idata.filters == 9 {
+            (row.rem_euclid(6), col.rem_euclid(6))
+        } else {
+            (row, col)
+        };
         unsafe { sys::libraw_COLOR(self.raw.as_ptr(), row, col) }
     }
 

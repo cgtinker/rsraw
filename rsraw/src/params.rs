@@ -135,6 +135,11 @@ impl OutputParams {
     pub fn output_bps(&self) -> i32 {
         self.0.output_bps
     }
+    /// Output bits per sample. LibRaw only supports 8 and 16; any other value makes
+    /// [`LibRaw::dcraw_make_mem_image`](crate::LibRaw::dcraw_make_mem_image),
+    /// [`LibRaw::copy_mem_image`](crate::LibRaw::copy_mem_image) and
+    /// [`LibRaw::dcraw_ppm_tiff_writer`](crate::LibRaw::dcraw_ppm_tiff_writer) return
+    /// [`Error::InvalidParameter`](crate::Error::InvalidParameter).
     pub fn set_output_bps(&mut self, v: i32) {
         self.0.output_bps = v;
     }
