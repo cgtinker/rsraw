@@ -33,6 +33,12 @@ fn build() {
         libraw.std("c++14");
     }
 
+    // Zero-fill LibRaw's buffers. A truncated or corrupt file can leave a decoder
+    // stopping early, and the Rust side hands out the raw, thumbnail and image buffers
+    // as slices, which must never expose uninitialized memory.
+    libraw.define("LIBRAW_CALLOC_RAWSTORE", None);
+    libraw.define("LIBRAW_USE_CALLOC_INSTEAD_OF_MALLOC", None);
+
     libraw.cpp(true);
     libraw.include("LibRaw/");
     libraw.include("shim/");

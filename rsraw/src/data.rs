@@ -4,7 +4,7 @@ use rsraw_sys as sys;
 
 use crate::{
     consts::{InternalThumbnailFormat, ThumbnailFormat},
-    util::{c_array_to_str, raw_slice_with_pitch, transparent_view},
+    util::{c_array_to_str, fits_allocation, raw_slice_with_pitch, transparent_view},
 };
 
 // ============================================================================
@@ -403,10 +403,7 @@ impl ColorData {
             None
         } else {
             Some(unsafe {
-                slice::from_raw_parts(
-                    self.0.profile as *const u8,
-                    self.0.profile_length as usize,
-                )
+                slice::from_raw_parts(self.0.profile as *const u8, self.0.profile_length as usize)
             })
         }
     }
@@ -581,13 +578,18 @@ impl Thumbnail {
         self.0.tcolors
     }
 
+    /// The unpacked thumbnail bytes (`thumbnail.thumb`, `tlength` bytes).
+    ///
+    /// `None` when no thumbnail is unpacked, or when `tlength` exceeds the buffer
+    /// LibRaw actually allocated (checked against the allocation, not trusted).
     pub fn thumb(&self) -> Option<&[u8]> {
-        if self.0.thumb.is_null() || self.0.tlength == 0 {
+        let ptr = self.0.thumb as *const u8;
+        let len = self.0.tlength as usize;
+        // SAFETY: `thumb` is null or a block from LibRaw's memory manager.
+        if ptr.is_null() || len == 0 || !unsafe { fits_allocation(ptr, len) } {
             None
         } else {
-            Some(unsafe {
-                slice::from_raw_parts(self.0.thumb as *const u8, self.0.tlength as usize)
-            })
+            Some(unsafe { slice::from_raw_parts(ptr, len) })
         }
     }
 }
@@ -634,10 +636,7 @@ transparent_view! {
 
 impl ThumbsList {
     pub fn thumbcount(&self) -> usize {
-        self.0
-            .thumbcount
-            .max(0)
-            .min(self.0.thumblist.len() as i32) as usize
+        self.0.thumbcount.max(0).min(self.0.thumblist.len() as i32) as usize
     }
 
     pub fn thumblist(&self) -> &[ThumbnailItem] {
@@ -678,6 +677,7 @@ impl RawData {
         unsafe {
             raw_slice_with_pitch(
                 self.0.raw_image,
+                self.0.raw_alloc as *const _,
                 self.0.sizes.raw_width,
                 self.0.sizes.raw_height,
                 self.0.sizes.raw_pitch,
@@ -690,6 +690,7 @@ impl RawData {
         unsafe {
             raw_slice_with_pitch(
                 self.0.color4_image,
+                self.0.raw_alloc as *const _,
                 self.0.sizes.raw_width,
                 self.0.sizes.raw_height,
                 self.0.sizes.raw_pitch,
@@ -702,6 +703,7 @@ impl RawData {
         unsafe {
             raw_slice_with_pitch(
                 self.0.color3_image,
+                self.0.raw_alloc as *const _,
                 self.0.sizes.raw_width,
                 self.0.sizes.raw_height,
                 self.0.sizes.raw_pitch,
@@ -714,6 +716,7 @@ impl RawData {
         unsafe {
             raw_slice_with_pitch(
                 self.0.float_image,
+                self.0.raw_alloc as *const _,
                 self.0.sizes.raw_width,
                 self.0.sizes.raw_height,
                 self.0.sizes.raw_pitch,
@@ -726,6 +729,7 @@ impl RawData {
         unsafe {
             raw_slice_with_pitch(
                 self.0.float3_image,
+                self.0.raw_alloc as *const _,
                 self.0.sizes.raw_width,
                 self.0.sizes.raw_height,
                 self.0.sizes.raw_pitch,
@@ -738,6 +742,7 @@ impl RawData {
         unsafe {
             raw_slice_with_pitch(
                 self.0.float4_image,
+                self.0.raw_alloc as *const _,
                 self.0.sizes.raw_width,
                 self.0.sizes.raw_height,
                 self.0.sizes.raw_pitch,

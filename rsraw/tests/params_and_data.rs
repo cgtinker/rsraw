@@ -17,18 +17,18 @@ fn test_output_params_all_getters_and_setters() {
     lr.set_camera_profile(Some("/tmp/cam.icc")).unwrap();
     lr.set_bad_pixels(Some("/tmp/bad.txt")).unwrap();
     lr.set_dark_frame(Some("/tmp/dark.pgm")).unwrap();
-    assert_eq!(lr.params().output_profile().as_deref(), Some("/tmp/out.icc"));
-    assert_eq!(lr.params().camera_profile().as_deref(), Some("/tmp/cam.icc"));
-    assert_eq!(lr.params().bad_pixels().as_deref(), Some("/tmp/bad.txt"));
-    assert_eq!(lr.params().dark_frame().as_deref(), Some("/tmp/dark.pgm"));
+    assert_eq!(lr.output_profile().as_deref(), Some("/tmp/out.icc"));
+    assert_eq!(lr.camera_profile().as_deref(), Some("/tmp/cam.icc"));
+    assert_eq!(lr.bad_pixels().as_deref(), Some("/tmp/bad.txt"));
+    assert_eq!(lr.dark_frame().as_deref(), Some("/tmp/dark.pgm"));
     lr.set_output_profile::<&str>(None).unwrap();
     lr.set_camera_profile::<&str>(None).unwrap();
     lr.set_bad_pixels::<&str>(None).unwrap();
     lr.set_dark_frame::<&str>(None).unwrap();
-    assert!(lr.params().output_profile().is_none());
-    assert!(lr.params().camera_profile().is_none());
-    assert!(lr.params().bad_pixels().is_none());
-    assert!(lr.params().dark_frame().is_none());
+    assert!(lr.output_profile().is_none());
+    assert!(lr.camera_profile().is_none());
+    assert!(lr.bad_pixels().is_none());
+    assert!(lr.dark_frame().is_none());
 
     // Every scalar/array getter & setter on OutputParams
     let p = lr.params_mut();

@@ -64,7 +64,8 @@ mod processed;
 mod util;
 
 use std::{
-    ffi::{c_void, CString},
+    borrow::Cow,
+    ffi::{c_void, CStr, CString},
     marker::PhantomData,
     mem,
     path::Path,
@@ -94,7 +95,7 @@ pub use processed::ProcessedImage;
 use callbacks::{
     data_error_trampoline, exif_parser_trampoline, progress_trampoline, CallbackState,
 };
-use util::{c_ptr_to_static_str, path_to_cstring};
+use util::{c_ptr_to_static_str, fits_allocation, path_to_cstring};
 
 // ============================================================================
 // Global LibRaw functions (`libraw.h`)
@@ -255,6 +256,9 @@ impl<'buf> LibRaw<'buf> {
     /// LibRaw only defines `libraw_open_wfile` when `LIBRAW_WIN32_UNICODEPATHS` is set, which
     /// MSVC always enables but MinGW toolchains may not, so other Windows targets fall back to
     /// the narrow (ANSI code page) path API.
+    ///
+    /// On failure the instance is left recycled (as after [`recycle`](Self::recycle)), with no
+    /// file open. LibRaw itself can keep a pointer to the stream it just deleted.
     pub fn open_file<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
         let path = path.as_ref();
         #[cfg(all(windows, target_env = "msvc"))]
@@ -265,12 +269,12 @@ impl<'buf> LibRaw<'buf> {
                 return Err(Error::InvalidPath);
             }
             wide.push(0);
-            Error::check(unsafe { sys::libraw_open_wfile(self.raw.as_ptr(), wide.as_ptr()) })
+            Error::check(unsafe { sys::libraw_shim_open_wfile(self.raw.as_ptr(), wide.as_ptr()) })
         }
         #[cfg(not(all(windows, target_env = "msvc")))]
         {
             let cpath = path_to_cstring(path)?;
-            Error::check(unsafe { sys::libraw_open_file(self.raw.as_ptr(), cpath.as_ptr()) })
+            Error::check(unsafe { sys::libraw_shim_open_file(self.raw.as_ptr(), cpath.as_ptr()) })
         }
     }
 
@@ -278,19 +282,29 @@ impl<'buf> LibRaw<'buf> {
     ///
     /// LibRaw keeps a pointer into `buf` until [`recycle_datastream`](Self::recycle_datastream),
     /// [`recycle`](Self::recycle), or drop; Rust's `'buf` lifetime enforces this safely.
+    ///
+    /// On failure the instance is left recycled, as with [`open_file`](Self::open_file).
     pub fn open_buffer(&mut self, buf: &'buf [u8]) -> Result<()> {
         Error::check(unsafe {
-            sys::libraw_open_buffer(self.raw.as_ptr(), buf.as_ptr() as *const c_void, buf.len())
+            sys::libraw_shim_open_buffer(
+                self.raw.as_ptr(),
+                buf.as_ptr() as *const c_void,
+                buf.len(),
+            )
         })
     }
 
     /// Open a raw Bayer dump buffer (`libraw_open_bayer`).
+    ///
+    /// Recycles the instance first, as the other opens do (LibRaw's `open_bayer` does not, and
+    /// data decoded from a previous file would otherwise be described by the new sizes). On
+    /// failure the instance is left recycled.
     pub fn open_bayer(&mut self, data: &'buf [u8], params: OpenBayerParams) -> Result<()> {
         let datalen = u32::try_from(data.len()).map_err(|_| Error::TooBig)?;
         Error::check(unsafe {
-            sys::libraw_open_bayer(
+            sys::libraw_shim_open_bayer(
                 self.raw.as_ptr(),
-                data.as_ptr() as *mut u8,
+                data.as_ptr(),
                 datalen,
                 params.raw_width,
                 params.raw_height,
@@ -345,13 +359,18 @@ impl<'buf> LibRaw<'buf> {
     }
 
     /// Unpack the default thumbnail into `thumbnail` (`libraw_unpack_thumb`).
+    ///
+    /// On failure `thumbnail` is marked empty (`tlength == 0`, format unknown): LibRaw can
+    /// fail after updating the size fields but not the buffer, or the other way round.
     pub fn unpack_thumb(&mut self) -> Result<()> {
-        Error::check(unsafe { sys::libraw_unpack_thumb(self.raw.as_ptr()) })
+        Error::check(unsafe { sys::libraw_shim_unpack_thumb(self.raw.as_ptr()) })
     }
 
     /// Unpack the `index`-th thumbnail from `thumbs_list` (`libraw_unpack_thumb_ex`).
+    ///
+    /// On failure `thumbnail` is marked empty, as with [`unpack_thumb`](Self::unpack_thumb).
     pub fn unpack_thumb_ex(&mut self, index: i32) -> Result<()> {
-        Error::check(unsafe { sys::libraw_unpack_thumb_ex(self.raw.as_ptr(), index) })
+        Error::check(unsafe { sys::libraw_shim_unpack_thumb_ex(self.raw.as_ptr(), index) })
     }
 
     /// Subtract black level from raw data (`libraw_subtract_black`).
@@ -392,7 +411,13 @@ impl<'buf> LibRaw<'buf> {
 
     /// Adjust margins to a vendor raw inset crop (`libraw_adjust_to_raw_inset_crop`).
     /// Returns the 1-based index of the applied crop (`0` if none applied).
+    ///
+    /// Returns [`Error::OutOfOrderCall`] while the `image` buffer is allocated: LibRaw changes
+    /// `width`/`height` without resizing it. Call [`free_image`](Self::free_image) first.
     pub fn adjust_to_raw_inset_crop(&mut self, mask: u32, maxcrop: f32) -> Result<i32> {
+        if !self.as_ref().image.is_null() {
+            return Err(Error::OutOfOrderCall);
+        }
         let rc = unsafe { sys::libraw_adjust_to_raw_inset_crop(self.raw.as_ptr(), mask, maxcrop) };
         if rc < 0 {
             Err(Error::from_code(rc).unwrap_or(Error::Unknown(rc)))
@@ -417,8 +442,40 @@ impl<'buf> LibRaw<'buf> {
     }
 
     /// Run dcraw-compatible postprocessing pipeline (`libraw_dcraw_process`).
+    ///
+    /// The paths set with [`set_output_profile`](Self::set_output_profile),
+    /// [`set_camera_profile`](Self::set_camera_profile), [`set_bad_pixels`](Self::set_bad_pixels)
+    /// and [`set_dark_frame`](Self::set_dark_frame) are passed to LibRaw for this call only.
     pub fn dcraw_process(&mut self) -> Result<()> {
-        Error::check(unsafe { sys::libraw_dcraw_process(self.raw.as_ptr()) })
+        self.set_path_params(true);
+        let rc = unsafe { sys::libraw_dcraw_process(self.raw.as_ptr()) };
+        self.set_path_params(false);
+        Error::check(rc)
+    }
+
+    /// Point `params`' path fields at the owned strings (`bind`), or null them.
+    ///
+    /// They are bound only around `dcraw_process`, the one LibRaw call that reads them, so
+    /// nothing done through [`params_mut`](Self::params_mut) (e.g. `mem::swap` with another
+    /// instance's params) can leave LibRaw holding a pointer to strings it does not own.
+    fn set_path_params(&mut self, bind: bool) {
+        fn ptr(s: &Option<CString>, bind: bool) -> *mut std::ffi::c_char {
+            match s {
+                Some(s) if bind => s.as_ptr() as *mut _,
+                _ => ptr::null_mut(),
+            }
+        }
+        let (o, c, b, d) = (
+            ptr(&self.output_profile, bind),
+            ptr(&self.camera_profile, bind),
+            ptr(&self.bad_pixels, bind),
+            ptr(&self.dark_frame, bind),
+        );
+        let p = &mut self.as_mut().params;
+        p.output_profile = o;
+        p.camera_profile = c;
+        p.bad_pixels = b;
+        p.dark_frame = d;
     }
 
     /// Render the processed image into an owned [`ProcessedImage`] (`libraw_dcraw_make_mem_image`).
@@ -514,30 +571,31 @@ impl<'buf> LibRaw<'buf> {
         })
     }
 
-    /// The format `LibRaw::copy_mem_image` will write, checked against what it actually writes.
+    /// The format `LibRaw::copy_mem_image` will write, checked against the image buffer.
     ///
-    /// `copy_mem_image` emits `sizes.height` rows of `sizes.width` pixels (swapped when
-    /// `flip & 4`) with `idata.colors` samples of 1 or 2 bytes (2 for any `output_bps != 8`),
-    /// while `get_mem_image_format` predicts post-rotation dimensions until `FUJI_ROTATE`
-    /// has run. Buffers are sized from the latter, so both must agree for the write to stay
-    /// in bounds.
+    /// `copy_mem_image` and `dcraw_ppm_tiff_writer` read `sizes.height` rows of `sizes.width`
+    /// pixels from `image` and write `idata.colors` samples of 1 or 2 bytes (2 for any
+    /// `output_bps != 8`) per pixel, while callers size their buffers from
+    /// `get_mem_image_format`, which predicts post-rotation dimensions until `FUJI_ROTATE` has
+    /// run. So the stage must be reached, the prediction must match the real output, and the
+    /// pixels read must fit the buffer LibRaw actually allocated (see [`image`](Self::image)).
     fn checked_mem_image_format(&self) -> Result<MemImageFormat> {
         let d = self.as_ref();
         if !matches!(d.params.output_bps, 8 | 16) {
             return Err(Error::InvalidParameter);
         }
-        if (d.progress_flags & consts::progress::THUMB_MASK) < consts::progress::PRE_INTERPOLATE
-            || d.image.is_null()
-        {
+        let (width, height) = self.image_dimensions().ok_or(Error::OutOfOrderCall)?;
+        if (d.progress_flags & consts::progress::THUMB_MASK) < consts::progress::PRE_INTERPOLATE {
             return Err(Error::OutOfOrderCall);
         }
         let fmt = self.get_mem_image_format();
-        let (mut width, mut height) = (u32::from(d.sizes.width), u32::from(d.sizes.height));
-        if d.sizes.flip & 4 != 0 {
-            mem::swap(&mut width, &mut height);
-        }
-        if fmt.width != width
-            || fmt.height != height
+        let (out_width, out_height) = if d.sizes.flip & 4 != 0 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        if fmt.width != out_width
+            || fmt.height != out_height
             || !(1..=4).contains(&d.idata.colors)
             || fmt.colors != d.idata.colors as u32
         {
@@ -548,14 +606,16 @@ impl<'buf> LibRaw<'buf> {
 
     /// Write the processed image as PPM or TIFF (`libraw_dcraw_ppm_tiff_writer`).
     ///
-    /// Returns [`Error::InvalidParameter`] unless `output_bps` is 8 or 16.
+    /// Returns [`Error::InvalidParameter`] unless `output_bps` is 8 or 16, and
+    /// [`Error::OutOfOrderCall`] before postprocessing has reached `PRE_INTERPOLATE` (the
+    /// writer reads `sizes.width * sizes.height` pixels, which e.g. a half-size
+    /// [`raw2image`](Self::raw2image) buffer does not hold). `sizes.iwidth`/`iheight` are
+    /// restored afterwards; LibRaw leaves them set to the output size.
     pub fn dcraw_ppm_tiff_writer<P: AsRef<Path>>(&mut self, path: P) -> Result<()> {
-        if !matches!(self.as_ref().params.output_bps, 8 | 16) {
-            return Err(Error::InvalidParameter);
-        }
+        self.checked_mem_image_format()?;
         let cpath = path_to_cstring(path.as_ref())?;
         Error::check(unsafe {
-            sys::libraw_dcraw_ppm_tiff_writer(self.raw.as_ptr(), cpath.as_ptr())
+            sys::libraw_shim_dcraw_ppm_tiff_writer(self.raw.as_ptr(), cpath.as_ptr())
         })
     }
 
@@ -659,56 +719,64 @@ impl<'buf> LibRaw<'buf> {
     // Safe owned path setters for `imgdata.params`
     // ------------------------------------------------------------------------
 
-    /// Set `params.output_profile` safely with owned storage on `LibRaw`.
+    /// Set `params.output_profile` (owned by this instance; passed to LibRaw during
+    /// [`dcraw_process`](Self::dcraw_process)).
     pub fn set_output_profile<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<()> {
         self.output_profile = match path {
             Some(p) => Some(path_to_cstring(p.as_ref())?),
             None => None,
         };
-        self.as_mut().params.output_profile = self
-            .output_profile
-            .as_ref()
-            .map_or(ptr::null_mut(), |s| s.as_ptr() as *mut _);
         Ok(())
     }
 
-    /// Set `params.camera_profile` safely with owned storage on `LibRaw`.
+    /// Set `params.camera_profile` (owned by this instance; passed to LibRaw during
+    /// [`dcraw_process`](Self::dcraw_process)).
     pub fn set_camera_profile<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<()> {
         self.camera_profile = match path {
             Some(p) => Some(path_to_cstring(p.as_ref())?),
             None => None,
         };
-        self.as_mut().params.camera_profile = self
-            .camera_profile
-            .as_ref()
-            .map_or(ptr::null_mut(), |s| s.as_ptr() as *mut _);
         Ok(())
     }
 
-    /// Set `params.bad_pixels` safely with owned storage on `LibRaw`.
+    /// Set `params.bad_pixels` (owned by this instance; passed to LibRaw during
+    /// [`dcraw_process`](Self::dcraw_process)).
     pub fn set_bad_pixels<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<()> {
         self.bad_pixels = match path {
             Some(p) => Some(path_to_cstring(p.as_ref())?),
             None => None,
         };
-        self.as_mut().params.bad_pixels = self
-            .bad_pixels
-            .as_ref()
-            .map_or(ptr::null_mut(), |s| s.as_ptr() as *mut _);
         Ok(())
     }
 
-    /// Set `params.dark_frame` safely with owned storage on `LibRaw`.
+    /// Set `params.dark_frame` (owned by this instance; passed to LibRaw during
+    /// [`dcraw_process`](Self::dcraw_process)).
     pub fn set_dark_frame<P: AsRef<Path>>(&mut self, path: Option<P>) -> Result<()> {
         self.dark_frame = match path {
             Some(p) => Some(path_to_cstring(p.as_ref())?),
             None => None,
         };
-        self.as_mut().params.dark_frame = self
-            .dark_frame
-            .as_ref()
-            .map_or(ptr::null_mut(), |s| s.as_ptr() as *mut _);
         Ok(())
+    }
+
+    /// Path set with [`set_output_profile`](Self::set_output_profile).
+    pub fn output_profile(&self) -> Option<Cow<'_, str>> {
+        self.output_profile.as_deref().map(CStr::to_string_lossy)
+    }
+
+    /// Path set with [`set_camera_profile`](Self::set_camera_profile).
+    pub fn camera_profile(&self) -> Option<Cow<'_, str>> {
+        self.camera_profile.as_deref().map(CStr::to_string_lossy)
+    }
+
+    /// Path set with [`set_bad_pixels`](Self::set_bad_pixels).
+    pub fn bad_pixels(&self) -> Option<Cow<'_, str>> {
+        self.bad_pixels.as_deref().map(CStr::to_string_lossy)
+    }
+
+    /// Path set with [`set_dark_frame`](Self::set_dark_frame).
+    pub fn dark_frame(&self) -> Option<Cow<'_, str>> {
+        self.dark_frame.as_deref().map(CStr::to_string_lossy)
     }
 
     // ------------------------------------------------------------------------
@@ -812,18 +880,43 @@ impl<'buf> LibRaw<'buf> {
     // Top-level `libraw_data_t` field views
     // ------------------------------------------------------------------------
 
-    /// 4-channel 16-bit working buffer (`imgdata.image`), length `sizes().iwidth() * sizes().iheight()`.
+    /// 4-channel 16-bit working buffer (`imgdata.image`), row-major with the
+    /// [`image_dimensions`](Self::image_dimensions) layout.
     /// Populated after [`raw2image`](Self::raw2image) or [`dcraw_process`](Self::dcraw_process).
     pub fn image(&self) -> Option<&[[u16; 4]]> {
+        let (width, height) = self.image_dimensions()?;
+        let len = width as usize * height as usize;
+        // SAFETY: `image_dimensions` checked that `len` pixels fit the allocation.
+        Some(unsafe { slice::from_raw_parts(self.as_ref().image, len) })
+    }
+
+    /// `(width, height)` of the pixels in the `image` buffer, or `None` if there is none.
+    ///
+    /// That is `sizes.iwidth x sizes.iheight` after [`raw2image`](Self::raw2image) (half size
+    /// when shrinking), and `sizes.width x sizes.height` once [`dcraw_process`](Self::dcraw_process)
+    /// has passed `PRE_INTERPOLATE` (which also covers Fuji rotation and pixel-aspect stretch,
+    /// where LibRaw replaces the buffer and updates only `width`/`height`).
+    ///
+    /// The result is checked against the size of the buffer LibRaw actually allocated, so
+    /// fields left stale by LibRaw give `None` rather than an out-of-bounds view.
+    pub fn image_dimensions(&self) -> Option<(u32, u32)> {
         let d = self.as_ref();
         if d.image.is_null() {
             return None;
         }
-        let len = (d.sizes.iwidth as usize).checked_mul(d.sizes.iheight as usize)?;
-        if len == 0 {
+        let interpolated =
+            (d.progress_flags & consts::progress::THUMB_MASK) >= consts::progress::PRE_INTERPOLATE;
+        let (width, height) = if interpolated {
+            (d.sizes.width, d.sizes.height)
+        } else {
+            (d.sizes.iwidth, d.sizes.iheight)
+        };
+        let len = usize::from(width) * usize::from(height);
+        // SAFETY: a non-null `image` is a block from LibRaw's memory manager.
+        if len == 0 || !unsafe { fits_allocation(d.image as *const [u16; 4], len) } {
             return None;
         }
-        Some(unsafe { slice::from_raw_parts(d.image, len) })
+        Some((u32::from(width), u32::from(height)))
     }
 
     pub fn sizes(&self) -> &ImageSizes {
@@ -917,5 +1010,42 @@ impl Drop for LibRaw<'_> {
 
             sys::libraw_close(self.raw.as_ptr());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The allocation checks only protect anything if the C runtime answers.
+    #[test]
+    fn alloc_size_is_known_for_libraw_buffers() {
+        let asset = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/assets/test-a7rm4.ARW");
+        let mut lr = LibRaw::from_file(asset).unwrap();
+        lr.params_mut().set_half_size(true);
+        lr.unpack().unwrap();
+        lr.unpack_thumb().unwrap();
+        lr.raw2image().unwrap();
+        let d = lr.as_ref();
+        let pixels = usize::from(d.sizes.iwidth) * usize::from(d.sizes.iheight);
+        let image = unsafe { util::alloc_capacity(d.image as *const [u16; 4]) };
+        let thumb = unsafe { util::alloc_capacity(d.thumbnail.thumb as *const u8) };
+        let raw = unsafe { util::alloc_capacity(d.rawdata.raw_alloc as *const u8) };
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "linux",
+            target_os = "android",
+            target_os = "freebsd",
+            windows
+        )) {
+            assert!(image.unwrap() >= pixels);
+            assert!(thumb.unwrap() >= d.thumbnail.tlength as usize);
+            let raw_bytes = d.sizes.raw_pitch as usize * usize::from(d.sizes.raw_height);
+            assert!(raw.unwrap() >= raw_bytes);
+            // Less the memory manager's padding: near what LibRaw asked for (allocators
+            // round large blocks up to whole pages).
+            assert!(thumb.unwrap() < d.thumbnail.tlength as usize + 64 * 1024);
+        }
+        assert_eq!(unsafe { util::alloc_capacity::<u8>(ptr::null()) }, Some(0));
     }
 }

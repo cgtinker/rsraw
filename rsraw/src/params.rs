@@ -5,15 +5,19 @@ use rsraw_sys as sys;
 
 use crate::{
     error::{Error, Result},
-    util::{c_array_to_str, c_ptr_to_str, transparent_view},
+    util::{c_array_to_str, transparent_view},
 };
 
 transparent_view! {
     /// Postprocessing parameters (`libraw_output_params_t`, `imgdata.params`).
     ///
-    /// String path pointers (`output_profile`, `camera_profile`, `bad_pixels`,
-    /// `dark_frame`) are read-only here and mutated via owned setters on [`LibRaw`](crate::LibRaw)
-    /// to guarantee memory safety.
+    /// The path fields (`output_profile`, `camera_profile`, `bad_pixels`, `dark_frame`)
+    /// are not exposed here: [`LibRaw`](crate::LibRaw) owns those strings (see
+    /// [`LibRaw::set_output_profile`](crate::LibRaw::set_output_profile) and friends) and
+    /// points LibRaw at them only for the duration of
+    /// [`dcraw_process`](crate::LibRaw::dcraw_process), the one call that reads them.
+    /// Outside it they are null, so swapping or overwriting an `OutputParams` can never
+    /// leave a pointer to another instance's strings behind.
     pub struct OutputParams(sys::libraw_output_params_t);
 }
 
@@ -114,22 +118,6 @@ impl OutputParams {
     }
     pub fn set_output_color(&mut self, v: i32) {
         self.0.output_color = v;
-    }
-
-    pub fn output_profile(&self) -> Option<Cow<'_, str>> {
-        unsafe { c_ptr_to_str(self.0.output_profile) }
-    }
-
-    pub fn camera_profile(&self) -> Option<Cow<'_, str>> {
-        unsafe { c_ptr_to_str(self.0.camera_profile) }
-    }
-
-    pub fn bad_pixels(&self) -> Option<Cow<'_, str>> {
-        unsafe { c_ptr_to_str(self.0.bad_pixels) }
-    }
-
-    pub fn dark_frame(&self) -> Option<Cow<'_, str>> {
-        unsafe { c_ptr_to_str(self.0.dark_frame) }
     }
 
     pub fn output_bps(&self) -> i32 {

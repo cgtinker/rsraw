@@ -201,11 +201,16 @@ fn test_unpack_raw_buffers_and_raw2image() {
     lr.raw2image_ex(true).unwrap();
     assert!(lr.image().is_some());
     lr.adjust_maximum().unwrap();
+    // Changing width/height under an allocated image is refused.
+    assert!(matches!(
+        lr.adjust_to_raw_inset_crop(0xFFFF, 0.55),
+        Err(Error::OutOfOrderCall)
+    ));
+    lr.free_image();
     let crop_idx = lr.adjust_to_raw_inset_crop(0xFFFF, 0.55).unwrap();
     assert!(crop_idx >= 0);
     lr.convert_float_to_int(4096.0, 32767.0, 16383.0).unwrap();
     lr.recycle_datastream();
-    lr.free_image();
 }
 
 #[test]
@@ -427,11 +432,11 @@ fn test_open_bayer_and_param_safety() {
         lr.set_dark_frame(Some(&p)).unwrap();
     }
     assert_eq!(
-        lr.params().output_profile().as_deref(),
+        lr.output_profile().as_deref(),
         Some("/tmp/nonexistent-profile.icc")
     );
     lr.set_output_profile::<&str>(None).unwrap();
-    assert!(lr.params().output_profile().is_none());
+    assert!(lr.output_profile().is_none());
 
     // Synthetic 32x32 8-bit Bayer image via open_bayer
     let bayer = vec![128u8; 32 * 32];

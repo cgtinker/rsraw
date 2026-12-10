@@ -1,12 +1,46 @@
 use std::{
     borrow::Cow,
-    ffi::{c_char, CStr, CString},
+    ffi::{c_char, c_void, CStr, CString},
     mem::{align_of, size_of},
     path::Path,
     slice,
 };
 
+use rsraw_sys as sys;
+
 use crate::error::{Error, Result};
+
+/// Number of `T` elements that fit the block LibRaw's memory manager allocated at
+/// `ptr`, as reported by the C runtime (`libraw_shim_alloc_size`). `None` when the
+/// platform cannot tell.
+///
+/// LibRaw's size fields (`iwidth`, `tlength`, ...) are not always updated together
+/// with the buffer they describe, so slices over LibRaw-owned buffers are checked
+/// against the allocation itself rather than trusted.
+///
+/// # Safety
+/// `ptr` must be null or the start of a live block allocated by LibRaw's memory
+/// manager (`imgdata.image`, `thumbnail.thumb`, `rawdata.raw_alloc`). Passing any
+/// other pointer to the C runtime's size query is undefined behavior.
+pub(crate) unsafe fn alloc_capacity<T>(ptr: *const T) -> Option<usize> {
+    if ptr.is_null() {
+        return Some(0);
+    }
+    let mut bytes = 0usize;
+    if unsafe { sys::libraw_shim_alloc_size(ptr as *const c_void, &mut bytes) } == 0 {
+        return None;
+    }
+    Some(bytes / size_of::<T>().max(1))
+}
+
+/// Whether `len` elements of `T` fit the LibRaw allocation at `ptr`. Trusts `len`
+/// only on platforms where the allocation size cannot be queried.
+///
+/// # Safety
+/// Same contract as [`alloc_capacity`].
+pub(crate) unsafe fn fits_allocation<T>(ptr: *const T, len: usize) -> bool {
+    unsafe { alloc_capacity(ptr) }.is_none_or(|cap| len <= cap)
+}
 
 /// Safely decode a fixed-size C `char[N]` array into a UTF-8 string (lossy).
 /// Bounded by `buf.len()`, so an unterminated buffer can never over-read.
@@ -65,12 +99,18 @@ pub(crate) fn path_to_cstring(path: &Path) -> Result<CString> {
 /// LibRaw stores rows with byte stride `raw_pitch` (falling back to
 /// `raw_width * size_of::<T>()` when `raw_pitch == 0`).
 ///
+/// When `ptr` is `rawdata.raw_alloc` (the usual case), the length is also checked
+/// against that allocation, see [`alloc_capacity`].
+///
 /// # Safety
 /// If `ptr` is non-null, it must point to an active LibRaw raw buffer allocated
-/// for at least `stride_elems * raw_height` elements of `T` valid for `'a`.
+/// for at least `stride_elems * raw_height` elements of `T` valid for `'a`
+/// (checked rather than assumed when `ptr == raw_alloc`). `raw_alloc` must be null
+/// or `rawdata.raw_alloc` of the same instance.
 #[inline]
 pub(crate) unsafe fn raw_slice_with_pitch<'a, T>(
     ptr: *const T,
+    raw_alloc: *const c_void,
     raw_width: u16,
     raw_height: u16,
     raw_pitch: u32,
@@ -89,6 +129,9 @@ pub(crate) unsafe fn raw_slice_with_pitch<'a, T>(
     };
     let len = stride_elems.checked_mul(raw_height as usize)?;
     if len == 0 {
+        return None;
+    }
+    if ptr as *const c_void == raw_alloc && !unsafe { fits_allocation(ptr, len) } {
         return None;
     }
     Some(unsafe { slice::from_raw_parts(ptr, len) })
@@ -189,17 +232,19 @@ mod tests {
     fn test_raw_slice_with_pitch() {
         let data = [1u16, 2, 3, 4, 5, 6, 7, 8];
         unsafe {
-            assert!(raw_slice_with_pitch::<u16>(std::ptr::null(), 4, 2, 8).is_none());
-            assert!(raw_slice_with_pitch(data.as_ptr(), 4, 0, 8).is_none());
+            assert!(
+                raw_slice_with_pitch::<u16>(std::ptr::null(), std::ptr::null(), 4, 2, 8).is_none()
+            );
+            assert!(raw_slice_with_pitch(data.as_ptr(), std::ptr::null(), 4, 0, 8).is_none());
             // Exact pitch
-            let s = raw_slice_with_pitch(data.as_ptr(), 4, 2, 8).unwrap();
+            let s = raw_slice_with_pitch(data.as_ptr(), std::ptr::null(), 4, 2, 8).unwrap();
             assert_eq!(s.len(), 8);
             // Zero pitch falls back to raw_width
-            let s2 = raw_slice_with_pitch(data.as_ptr(), 4, 2, 0).unwrap();
+            let s2 = raw_slice_with_pitch(data.as_ptr(), std::ptr::null(), 4, 2, 0).unwrap();
             assert_eq!(s2.len(), 8);
             // Unaligned pointer rejected
             let unaligned = (data.as_ptr() as *const u8).add(1) as *const u16;
-            assert!(raw_slice_with_pitch(unaligned, 2, 1, 4).is_none());
+            assert!(raw_slice_with_pitch(unaligned, std::ptr::null(), 2, 1, 4).is_none());
         }
     }
 }

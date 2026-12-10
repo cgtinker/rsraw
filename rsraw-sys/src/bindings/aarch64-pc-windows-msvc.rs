@@ -3988,6 +3988,52 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 unsafe extern "C" {
+    pub fn libraw_shim_open_file(lr: *mut libraw_data_t, file: *const libc::c_char) -> libc::c_int;
+}
+unsafe extern "C" {
+    pub fn libraw_shim_open_wfile(lr: *mut libraw_data_t, file: *const wchar_t) -> libc::c_int;
+}
+unsafe extern "C" {
+    pub fn libraw_shim_open_buffer(
+        lr: *mut libraw_data_t,
+        buffer: *const libc::c_void,
+        size: usize,
+    ) -> libc::c_int;
+}
+unsafe extern "C" {
+    pub fn libraw_shim_open_bayer(
+        lr: *mut libraw_data_t,
+        data: *const libc::c_uchar,
+        datalen: libc::c_uint,
+        raw_width: ushort,
+        raw_height: ushort,
+        left_margin: ushort,
+        top_margin: ushort,
+        right_margin: ushort,
+        bottom_margin: ushort,
+        procflags: libc::c_uchar,
+        bayer_pattern: libc::c_uchar,
+        unused_bits: libc::c_uint,
+        otherflags: libc::c_uint,
+        black_level: libc::c_uint,
+    ) -> libc::c_int;
+}
+unsafe extern "C" {
+    pub fn libraw_shim_unpack_thumb(lr: *mut libraw_data_t) -> libc::c_int;
+}
+unsafe extern "C" {
+    pub fn libraw_shim_unpack_thumb_ex(lr: *mut libraw_data_t, index: libc::c_int) -> libc::c_int;
+}
+unsafe extern "C" {
+    pub fn libraw_shim_dcraw_ppm_tiff_writer(
+        lr: *mut libraw_data_t,
+        filename: *const libc::c_char,
+    ) -> libc::c_int;
+}
+unsafe extern "C" {
+    pub fn libraw_shim_alloc_size(ptr: *const libc::c_void, size: *mut usize) -> libc::c_int;
+}
+unsafe extern "C" {
     pub fn libraw_shim_set_cancel_flag(lr: *mut libraw_data_t);
 }
 unsafe extern "C" {
