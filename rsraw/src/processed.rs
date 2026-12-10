@@ -1,103 +1,117 @@
 use std::{
     fmt::{self, Debug, Formatter},
-    ops::Deref,
+    mem::align_of,
+    ptr::NonNull,
     slice,
 };
 
 use rsraw_sys as sys;
 
-use crate::raw::{BitDepth, BIT_DEPTH_16, BIT_DEPTH_8};
+use crate::consts::ImageFormat;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ImageFormat {
-    Jpeg,
-    Bitmap,
+/// Owned wrapper around `libraw_processed_image_t`.
+///
+/// Returned by [`LibRaw::dcraw_make_mem_image`](crate::LibRaw::dcraw_make_mem_image) and
+/// [`LibRaw::dcraw_make_mem_thumb`](crate::LibRaw::dcraw_make_mem_thumb), and automatically
+/// freed with `libraw_dcraw_clear_mem` on drop.
+pub struct ProcessedImage {
+    raw: NonNull<sys::libraw_processed_image_t>,
 }
 
-pub struct ProcessedImage<const D: BitDepth> {
-    inner: *mut sys::libraw_processed_image_t,
-}
+// SAFETY: `libraw_processed_image_t` is an independent immutable heap allocation
+// owned exclusively by `ProcessedImage`.
+unsafe impl Send for ProcessedImage {}
+unsafe impl Sync for ProcessedImage {}
 
-unsafe impl Sync for ProcessedImage<BIT_DEPTH_8> {}
-unsafe impl Send for ProcessedImage<BIT_DEPTH_8> {}
-unsafe impl Sync for ProcessedImage<BIT_DEPTH_16> {}
-unsafe impl Send for ProcessedImage<BIT_DEPTH_16> {}
-
-impl<const D: BitDepth> ProcessedImage<D> {
-    pub(crate) unsafe fn from_raw(ptr: *mut sys::libraw_processed_image_t) -> Self {
-        debug_assert!(!ptr.is_null());
-        Self { inner: ptr }
+impl ProcessedImage {
+    /// # Safety
+    /// `ptr` must be a valid non-null pointer allocated by `libraw_dcraw_make_mem_image`
+    /// or `libraw_dcraw_make_mem_thumb`.
+    pub(crate) unsafe fn from_raw(ptr: NonNull<sys::libraw_processed_image_t>) -> Self {
+        Self { raw: ptr }
     }
 
-    pub fn width(&self) -> u32 {
-        unsafe { (*self.inner).width }.into()
+    #[inline]
+    fn as_ref(&self) -> &sys::libraw_processed_image_t {
+        unsafe { self.raw.as_ref() }
     }
 
-    pub fn height(&self) -> u32 {
-        unsafe { (*self.inner).height }.into()
+    /// Format of the image (`libraw_processed_image_t::type`).
+    #[inline]
+    pub fn image_type(&self) -> ImageFormat {
+        ImageFormat::from_raw(self.as_ref().type_)
     }
 
-    pub fn image_format(&self) -> ImageFormat {
-        match unsafe { (*self.inner).type_ } {
-            sys::LibRaw_image_formats_LIBRAW_IMAGE_JPEG => ImageFormat::Jpeg,
-            sys::LibRaw_image_formats_LIBRAW_IMAGE_BITMAP => ImageFormat::Bitmap,
-            _ => unreachable!(),
-        }
+    #[inline]
+    pub fn width(&self) -> u16 {
+        self.as_ref().width
     }
 
+    #[inline]
+    pub fn height(&self) -> u16 {
+        self.as_ref().height
+    }
+
+    #[inline]
     pub fn colors(&self) -> u16 {
-        unsafe { (*self.inner).colors }
+        self.as_ref().colors
     }
 
+    #[inline]
     pub fn bits(&self) -> u16 {
-        unsafe { (*self.inner).bits }
+        self.as_ref().bits
     }
 
+    #[inline]
     pub fn data_size(&self) -> usize {
-        unsafe { (*self.inner).data_size as usize }
+        self.as_ref().data_size as usize
     }
-}
 
-impl Deref for ProcessedImage<BIT_DEPTH_8> {
-    type Target = [u8];
-
-    fn deref(&self) -> &Self::Target {
-        unsafe {
-            slice::from_raw_parts(
-                (*self.inner).data.as_ptr(),
-                (*self.inner).data_size as usize,
-            )
+    /// Raw byte buffer (`data[0..data_size]`). Valid for all image formats
+    /// (8-bit/16-bit bitmaps, JPEG, JPEG-XL, H265).
+    #[inline]
+    pub fn data(&self) -> &[u8] {
+        let len = self.data_size();
+        if len == 0 {
+            return &[];
         }
+        unsafe { slice::from_raw_parts(self.as_ref().data.as_ptr(), len) }
     }
-}
 
-impl Deref for ProcessedImage<BIT_DEPTH_16> {
-    type Target = [u16];
-
-    fn deref(&self) -> &Self::Target {
-        unsafe {
-            debug_assert_eq!((*self.inner).data.as_ptr() as usize % 2, 0);
-
-            slice::from_raw_parts(
-                (*self.inner).data.as_ptr() as *const u16,
-                (*self.inner).data_size as usize / 2,
-            )
+    /// Native-endian 16-bit sample slice when `image_type() == ImageFormat::Bitmap`,
+    /// `bits() == 16`, `data_size()` is even, and the buffer is 2-byte aligned.
+    #[inline]
+    pub fn data_u16(&self) -> Option<&[u16]> {
+        if self.image_type() != ImageFormat::Bitmap || self.bits() != 16 {
+            return None;
         }
+        let byte_len = self.data_size();
+        if !byte_len.is_multiple_of(2) {
+            return None;
+        }
+        let ptr = self.as_ref().data.as_ptr();
+        if !(ptr as usize).is_multiple_of(align_of::<u16>()) {
+            return None;
+        }
+        if byte_len == 0 {
+            return Some(&[]);
+        }
+        Some(unsafe { slice::from_raw_parts(ptr as *const u16, byte_len / 2) })
     }
 }
 
-impl<const D: BitDepth> Drop for ProcessedImage<D> {
+impl Drop for ProcessedImage {
     fn drop(&mut self) {
-        unsafe { sys::libraw_dcraw_clear_mem(self.inner) }
+        unsafe { sys::libraw_dcraw_clear_mem(self.raw.as_ptr()) }
     }
 }
 
-impl<const D: BitDepth> Debug for ProcessedImage<D> {
+impl Debug for ProcessedImage {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProcessedImage")
+            .field("type", &self.image_type())
             .field("width", &self.width())
             .field("height", &self.height())
-            .field("image_format", &self.image_format())
             .field("colors", &self.colors())
             .field("bits", &self.bits())
             .field("data_size", &self.data_size())

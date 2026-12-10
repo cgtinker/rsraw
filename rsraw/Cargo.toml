@@ -2,11 +2,11 @@
 name = "rsraw"
 version = "0.1.0"
 edition = "2021"
-authors = ["hexilee <i@hexilee.me>"]
-description = "A comprehensive Rust wrapper for the LibRaw library, providing safe and idiomatic access to raw image processing capabilities, works on Linux/Windows/MacOS/iOS/Android."
+authors = ["hexilee <i@hexilee.me>", "cgtinker"]
+description = "Safe, flat Rust bindings for the LibRaw library aligned with its C/C++ headers."
 license = "MIT"
-repository = "https://github.com/hexilee/rsraw"
-homepage = "https://github.com/hexilee/rsraw"
+repository = "https://github.com/cgtinker/rsraw"
+homepage = "https://github.com/cgtinker/rsraw"
 documentation = "https://docs.rs/rsraw"
 keywords = ["raw", "image", "processing", "libraw", "exif"]
 categories = ["multimedia::images", "filesystem", "parsing"]
@@ -15,6 +15,3 @@ exclude = ["tests/assets"]
 
 [dependencies]
 rsraw-sys = { path = "../rsraw-sys", version = "0.1" }
-chrono = { version = "0.4", features = ["clock", "serde"] }
-tracing = "0.1"
-serde = { version = "1.0", features = ["derive"] }
